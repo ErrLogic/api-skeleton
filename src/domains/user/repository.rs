@@ -6,22 +6,10 @@ use uuid::Uuid;
 
 use super::entity::User;
 
-/// Infrastructure layer errors for user data access operations.
-///
-/// These errors represent failures at the user data persistence boundary,
-/// distinct from user business logic errors. They capture infrastructure
-/// concerns like database connectivity, constraint violations, and
-/// system-level failures that prevent user data operations from completing.
-///
-/// **Domain scope**: While these are infrastructure errors, they are scoped
-/// to user data operations. This allows for domain-specific error handling
-/// and metrics while maintaining clear separation from business logic.
-///
-/// **Architecture role**:
-/// - Infrastructure layer: Represents technical failures, not business rule violations
-/// - Conversion boundary: Transformed into transport layer errors by user services
-/// - System concerns: Database connectivity, constraint violations, timeouts
-/// - Implementation-specific: May include database-specific error details for debugging
+/// Errors returned by user repository operations.
+/// Internal: Database connection issues or SQL errors.
+/// NotFound: User ID does not exist (only from get_by_id_strict).
+/// EmailConflict: Attempted to create/update with an email that already exists.
 #[derive(Debug, Error)]
 pub enum UserRepositoryError {
     #[error("user repository error: {0}")]
@@ -47,83 +35,23 @@ impl From<sqlx::Error> for UserRepositoryError {
     }
 }
 
-/// Abstract data access interface for user persistence operations.
-///
-/// This trait defines the user data persistence contract without coupling business
-/// logic to specific database technologies or implementations. It serves as
-/// the boundary between the user business logic and infrastructure layers,
-/// enabling different storage strategies (PostgreSQL, MongoDB, in-memory, etc.)
-/// while keeping user business logic database-agnostic.
-///
-/// **Domain scope**: This repository is specific to the user domain and handles
-/// only user-related data operations. It has no knowledge of other domains.
-///
-/// **Architecture role**:
-/// - Abstraction barrier: Isolates user business logic from persistence details
-/// - Infrastructure interface: Defines what user storage operations are needed
-/// - Implementation flexibility: Multiple storage backends can implement this trait
-/// - Testing seam: Enables easy mocking for unit tests without database dependencies
-///
-/// **Design principles**:
-/// - Operations mirror user business needs, not database schema structure
-/// - Error handling focuses on what can go wrong, not how it goes wrong
-/// - Return types match user domain model, not storage model (database rows)
-/// - Methods support both successful operations and expected failure cases
+/// CRUD operations for user data in PostgreSQL.
+/// All operations are async and may fail with database connectivity issues.
 #[async_trait]
 pub trait UserRepository: Send + Sync {
-    /// Persists a new user with the given name and email.
-    ///
-    /// Creates a new user record with generated ID and timestamps,
-    /// returning the complete user domain entity. The email uniqueness
-    /// constraint is enforced at the database level.
-    ///
-    /// # Errors
-    ///
-    /// - `UserRepositoryError::EmailConflict` if email already exists
-    /// - `UserRepositoryError::Internal` for database connectivity or other constraint issues
+    /// Creates user with auto-generated UUID and timestamps. Returns EmailConflict if email exists.
     async fn create(&self, name: &str, email: &str) -> Result<User, UserRepositoryError>;
 
-    /// Retrieves a user by their unique identifier.
-    ///
-    /// Returns `Some(user)` if found, `None` if no user exists with that ID.
-    /// This distinguishes between "not found" (Ok(None)) and system errors.
-    ///
-    /// # Errors
-    ///
-    /// - `UserRepositoryError::Internal` for database connectivity issues
+    /// Returns Some(User) if found, None if not found.
     async fn find_by_id(&self, id: Uuid) -> Result<Option<User>, UserRepositoryError>;
 
-    /// Retrieves a user by their email address.
-    ///
-    /// Returns `Some(user)` if found, `None` if no user exists with that email.
-    /// Email comparison is case-insensitive as emails are stored normalized.
-    ///
-    /// # Errors
-    ///
-    /// - `UserRepositoryError::Internal` for database connectivity issues
+    /// Searches by lowercase email. Returns Some(User) if found, None if not found.
     async fn find_by_email(&self, email: &str) -> Result<Option<User>, UserRepositoryError>;
 
-    /// Retrieves all users with optional pagination.
-    ///
-    /// Returns a list of users ordered by creation time (newest first).
-    /// In a production system, this should always include pagination to
-    /// prevent memory and performance issues with large datasets.
-    ///
-    /// # Errors
-    ///
-    /// - `UserRepositoryError::Internal` for database connectivity issues
+    /// Returns users with default limit=50, max=100, ordered by created_at DESC.
     async fn list(&self, limit: Option<i64>, offset: Option<i64>) -> Result<Vec<User>, UserRepositoryError>;
 
-    /// Updates a user with partial field changes.
-    ///
-    /// Supports partial updates through optional parameters - only provided
-    /// fields are updated. Returns the updated entity if found, None if
-    /// no user exists with the given ID.
-    ///
-    /// # Errors
-    ///
-    /// - `UserRepositoryError::EmailConflict` if email change conflicts with existing user
-    /// - `UserRepositoryError::Internal` for database connectivity or other constraint issues
+    /// Updates non-None fields using COALESCE, sets updated_at=NOW(). Returns None if user not found.
     async fn update(
         &self,
         id: Uuid,
@@ -131,31 +59,15 @@ pub trait UserRepository: Send + Sync {
         email: Option<&str>,
     ) -> Result<Option<User>, UserRepositoryError>;
 
-    /// Retrieves a user by their unique identifier with explicit NotFound error.
-    ///
-    /// This method demonstrates explicit NotFound error usage versus Optional returns.
-    /// It's used by services that need to distinguish between "not found" errors
-    /// and successful empty results for logging and metrics purposes.
+    /// Returns User or NotFound error (unlike find_by_id which returns None).
     async fn get_by_id_strict(&self, id: Uuid) -> Result<User, UserRepositoryError>;
 
-    /// Removes a user from persistent storage.
-    ///
-    /// Returns `true` if a user was deleted, `false` if no user existed
-    /// with the given ID. This allows callers to distinguish between
-    /// successful deletion and "not found" cases.
-    ///
-    /// # Errors
-    ///
-    /// - `UserRepositoryError::Internal` for database connectivity issues
+    /// Returns true if user found and deleted, false if user didn't exist.
     async fn delete(&self, id: Uuid) -> Result<bool, UserRepositoryError>;
 }
 
-/// Internal database row representation for users table.
-///
-/// This struct maps directly to the PostgreSQL table structure and handles
-/// the impedance mismatch between database types and user domain types.
-/// It's kept private to maintain the abstraction boundary - external
-/// code only sees user domain entities, never database rows.
+/// Maps PostgreSQL user table rows to User entities.
+/// Private to maintain abstraction between database and domain layers.
 #[derive(sqlx::FromRow)]
 struct UserRow {
     id: Uuid,
@@ -177,32 +89,14 @@ impl From<UserRow> for User {
     }
 }
 
-/// PostgreSQL-specific implementation of user data persistence.
-///
-/// Provides concrete user data access operations using PostgreSQL as the storage
-/// backend. This implementation handles SQL query construction, parameter
-/// binding, result mapping, and error conversion while maintaining the
-/// abstraction defined by the UserRepository trait.
-///
-/// **Domain scope**: This implementation is specific to user data operations
-/// and contains only user-related database queries and mappings.
-///
-/// **Design considerations**:
-/// - Uses connection pooling for efficient resource management
-/// - Handles partial updates with COALESCE for optional field updates
-/// - Provides atomic operations with appropriate transaction boundaries
-/// - Maps database errors to user repository-layer error types
-/// - Returns user domain entities, not database-specific types
-/// - Enforces email uniqueness through database constraints
+/// PostgreSQL implementation of UserRepository trait.
+/// Uses connection pooling and converts sqlx errors to UserRepositoryError.
 pub struct PgUserRepository {
     pool: PgPool,
 }
 
 impl PgUserRepository {
-    /// Creates a new PostgreSQL user repository with the provided connection pool.
-    ///
-    /// Takes ownership of the pool to ensure proper connection management
-    /// and resource cleanup throughout the repository's lifetime.
+    /// Creates repository instance with PostgreSQL connection pool.
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }

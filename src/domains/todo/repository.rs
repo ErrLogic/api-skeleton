@@ -6,22 +6,9 @@ use uuid::Uuid;
 
 use super::entity::Todo;
 
-/// Infrastructure layer errors for todo data access operations.
-///
-/// These errors represent failures at the todo data persistence boundary,
-/// distinct from todo business logic errors. They capture infrastructure
-/// concerns like database connectivity, constraint violations, and
-/// system-level failures that prevent todo data operations from completing.
-///
-/// **Domain scope**: While these are infrastructure errors, they are scoped
-/// to todo data operations. This allows for domain-specific error handling
-/// and metrics while maintaining clear separation from business logic.
-///
-/// **Architecture role**:
-/// - Infrastructure layer: Represents technical failures, not business rule violations
-/// - Conversion boundary: Transformed into transport layer errors by todo services
-/// - System concerns: Database connectivity, constraint violations, timeouts
-/// - Implementation-specific: May include database-specific error details for debugging
+/// Errors returned by todo repository operations.
+/// Internal: Database connection issues or SQL errors.
+/// NotFound: Todo ID does not exist (only from get_by_id_strict).
 #[derive(Debug, Error)]
 pub enum TodoRepositoryError {
     #[error("todo repository error: {0}")]
@@ -37,70 +24,37 @@ impl From<sqlx::Error> for TodoRepositoryError {
     }
 }
 
-/// Abstract data access interface for todo persistence operations.
-///
-/// This trait defines the todo data persistence contract without coupling business
-/// logic to specific database technologies or implementations. It serves as
-/// the boundary between the todo business logic and infrastructure layers,
-/// enabling different storage strategies (PostgreSQL, MongoDB, in-memory, etc.)
-/// while keeping todo business logic database-agnostic.
-///
-/// **Domain scope**: This repository is specific to the todo domain and handles
-/// only todo-related data operations. It has no knowledge of other domains.
-///
-/// **Architecture role**:
-/// - Abstraction barrier: Isolates todo business logic from persistence details
-/// - Infrastructure interface: Defines what todo storage operations are needed
-/// - Implementation flexibility: Multiple storage backends can implement this trait
-/// - Testing seam: Enables easy mocking for unit tests without database dependencies
-///
-/// **Design principles**:
-/// - Operations mirror todo business needs, not database schema structure
-/// - Error handling focuses on what can go wrong, not how it goes wrong
-/// - Return types match todo domain model, not storage model (database rows)
-/// - Methods support both successful operations and expected failure cases
+/// CRUD operations for todo data in PostgreSQL.
+/// All operations are async and may fail with database connectivity issues.
 #[async_trait]
 pub trait TodoRepository: Send + Sync {
-    /// Persists a new todo with the given title.
+    /// Creates a new todo with the given title.
     ///
-    /// Creates a new todo record with generated ID and timestamps,
-    /// returning the complete todo domain entity.
-    ///
-    /// # Errors
-    ///
-    /// - `TodoRepositoryError::Internal` for database connectivity or constraint issues
+    /// Generates UUID, sets completed=false, and timestamps automatically.
+    /// Returns the complete todo entity with all generated fields.
     async fn create(&self, title: &str) -> Result<Todo, TodoRepositoryError>;
 
-    /// Retrieves a paginated subset of todos with total count.
+    /// Retrieves todos with pagination.
     ///
-    /// Returns both the requested page of todos and the total count across
-    /// all pages, enabling efficient pagination without separate count queries.
-    /// Results are ordered by creation time (newest first).
-    ///
-    /// # Errors
-    ///
-    /// - `TodoRepositoryError::Internal` for database connectivity issues
+    /// Executes two queries: SELECT for data + COUNT(*) for total.
+    /// Orders by created_at DESC (newest first).
+    /// Returns (todos, total_count) for the entire table.
     async fn list_paginated(
         &self,
         page: i64,
         per_page: i64,
     ) -> Result<(Vec<Todo>, i64), TodoRepositoryError>;
 
-    /// Retrieves a todo by its unique identifier with explicit NotFound error.
+    /// Retrieves todo by ID, returns NotFound error if missing.
     ///
-    /// This method demonstrates explicit NotFound error usage for metrics and logging.
+    /// Unlike optional methods, this explicitly returns TodoRepositoryError::NotFound
+    /// rather than None for missing records.
     async fn get_by_id_strict(&self, id: Uuid) -> Result<Todo, TodoRepositoryError>;
 
-
-    /// Updates a todo with partial field changes.
+    /// Updates todo fields. Only non-None parameters are updated.
     ///
-    /// Supports partial updates through optional parameters - only provided
-    /// fields are updated. Returns the updated entity if found, None if
-    /// no todo exists with the given ID.
-    ///
-    /// # Errors
-    ///
-    /// - `TodoRepositoryError::Internal` for database connectivity or constraint issues
+    /// Uses COALESCE in SQL to preserve existing values for None fields.
+    /// Always updates updated_at timestamp. Returns None if todo doesn't exist.
     async fn update(
         &self,
         id: Uuid,
@@ -108,24 +62,14 @@ pub trait TodoRepository: Send + Sync {
         completed: Option<bool>,
     ) -> Result<Option<Todo>, TodoRepositoryError>;
 
-    /// Removes a todo from persistent storage.
+    /// Deletes todo by ID. Returns true if todo was found and deleted.
     ///
-    /// Returns `true` if a todo was deleted, `false` if no todo existed
-    /// with the given ID. This allows callers to distinguish between
-    /// successful deletion and "not found" cases.
-    ///
-    /// # Errors
-    ///
-    /// - `TodoRepositoryError::Internal` for database connectivity issues
+    /// Returns false if no todo exists with the given ID (not an error).
     async fn delete(&self, id: Uuid) -> Result<bool, TodoRepositoryError>;
 }
 
-/// Internal database row representation for todos table.
-///
-/// This struct maps directly to the PostgreSQL table structure and handles
-/// the impedance mismatch between database types and todo domain types.
-/// It's kept private to maintain the abstraction boundary - external
-/// code only sees todo domain entities, never database rows.
+/// Maps PostgreSQL todos table rows to Todo entities.
+/// Private to maintain abstraction between database and domain layers.
 #[derive(sqlx::FromRow)]
 struct TodoRow {
     id: Uuid,
@@ -147,31 +91,14 @@ impl From<TodoRow> for Todo {
     }
 }
 
-/// PostgreSQL-specific implementation of todo data persistence.
-///
-/// Provides concrete todo data access operations using PostgreSQL as the storage
-/// backend. This implementation handles SQL query construction, parameter
-/// binding, result mapping, and error conversion while maintaining the
-/// abstraction defined by the TodoRepository trait.
-///
-/// **Domain scope**: This implementation is specific to todo data operations
-/// and contains only todo-related database queries and mappings.
-///
-/// **Design considerations**:
-/// - Uses connection pooling for efficient resource management
-/// - Handles partial updates with COALESCE for optional field updates
-/// - Provides atomic operations with appropriate transaction boundaries
-/// - Maps database errors to todo repository-layer error types
-/// - Returns todo domain entities, not database-specific types
+/// PostgreSQL implementation of TodoRepository trait.
+/// Uses connection pooling and converts sqlx errors to TodoRepositoryError.
 pub struct PgTodoRepository {
     pool: PgPool,
 }
 
 impl PgTodoRepository {
-    /// Creates a new PostgreSQL todo repository with the provided connection pool.
-    ///
-    /// Takes ownership of the pool to ensure proper connection management
-    /// and resource cleanup throughout the repository's lifetime.
+    /// Creates repository instance with PostgreSQL connection pool.
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }

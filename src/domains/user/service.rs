@@ -13,57 +13,21 @@ use super::error::UserDomainError;
 use super::repository::{UserRepository, UserRepositoryError};
 use super::usecase::UserUsecase;
 
-/// Business logic service for user domain operations with Redis caching.
-///
-/// This service sits between the user use case interface and the user data access layer,
-/// implementing the actual business logic for user operations. It orchestrates
-/// domain validation, repository interactions, caching strategies, and error handling
-/// while maintaining separation from HTTP concerns.
-///
-/// **Domain scope**: This service is specific to the user domain and handles
-/// only user-related business operations. It contains no references to other
-/// domains and focuses exclusively on user business logic.
-///
-/// **Architecture role**:
-/// - Business logic layer: Implements user domain operations and workflows
-/// - Error conversion: Translates user domain/repository errors to transport errors
-/// - Repository coordination: Orchestrates user data access operations
-/// - Validation orchestration: Ensures user domain rules are enforced
-/// - Duplicate prevention: Enforces business rules like email uniqueness
-/// - Caching strategy: Implements read-through cache for user lookups
-///
-/// **Caching strategy**:
-/// - GET operations: Check Redis cache first, fallback to database
-/// - CREATE/UPDATE operations: Write-through to cache after database operation
-/// - Cache TTL: 1 hour for user data to balance freshness and performance
-/// - Cache keys: "user:{id}" format for consistent key naming
-///
-/// **Design principles**:
-/// - Depends on user repository abstraction, not concrete implementation
-/// - Handles cross-cutting concerns like input normalization and caching
-/// - Converts errors at layer boundaries for proper separation
-/// - Implements user use case trait to enable dependency inversion
-/// - Encapsulates business logic like duplicate email prevention
+/// User business logic implementation with PostgreSQL and Redis caching.
+/// Validates requests, enforces email uniqueness, and caches users for 1 hour.
+/// Cache keys: "user:{id}".
 pub struct UserService {
     repo: Arc<dyn UserRepository>,
     redis_client: Arc<redis::Client>,
 }
 
 impl UserService {
-    /// Creates a new UserService with the provided user repository and Redis client dependencies.
-    ///
-    /// Takes a user repository trait object to maintain loose coupling and enable
-    /// different storage implementations (PostgreSQL, in-memory, etc.) for users.
-    /// Redis client is used for caching user data to improve read performance.
+    /// Creates service with user repository and Redis client dependencies.
     pub fn new(repo: Arc<dyn UserRepository>, redis_client: Arc<redis::Client>) -> Self {
         Self { repo, redis_client }
     }
 
-    /// Caches a user in Redis with TTL.
-    ///
-    /// Stores the user as JSON with a 1-hour TTL for performance optimization.
-    /// Uses multiplexed Redis connection for improved performance and connection reuse.
-    /// Errors are logged but don't fail the operation since cache is optional.
+    /// Stores user as JSON in Redis with 1-hour TTL. Logs errors but doesn't fail on cache issues.
     async fn cache_user(&self, user: &User) {
         if let Ok(mut conn) = self.redis_client.get_multiplexed_async_connection().await {
             let cache_key = format!("user:{}", user.id);
@@ -84,11 +48,7 @@ impl UserService {
         }
     }
 
-    /// Retrieves a user from Redis cache.
-    ///
-    /// Returns None if not found in cache or on any error.
-    /// Cache misses and errors are logged for monitoring but don't fail the operation.
-    /// Uses multiplexed connection for better performance.
+    /// Returns Some(User) from Redis cache or None if not found/error.
     async fn get_cached_user(&self, id: Uuid) -> Option<User> {
         let mut conn = self.redis_client.get_multiplexed_async_connection().await.ok()?;
         let cache_key = format!("user:{}", id);
@@ -110,10 +70,7 @@ impl UserService {
         }
     }
 
-    /// Removes a user from cache.
-    ///
-    /// Called during updates and deletes to maintain cache consistency.
-    /// Uses multiplexed connection for consistency with other cache operations.
+    /// Deletes user from Redis cache. Called on updates/deletes.
     async fn invalidate_cache(&self, id: Uuid) {
         if let Ok(mut conn) = self.redis_client.get_multiplexed_async_connection().await {
             let cache_key = format!("user:{}", id);

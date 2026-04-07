@@ -2,30 +2,16 @@ use serde::Deserialize;
 
 use super::error::TodoDomainError;
 
-/// Request to create a new todo item.
-///
-/// Represents the data needed to create a todo, separate from the entity itself
-/// to maintain clear boundaries between input validation and domain logic.
-/// This DTO carries data from the HTTP layer through validation and into
-/// business logic operations within the todo domain.
-///
-/// **Domain scope**: This DTO is specific to the todo domain and contains
-/// only the data relevant for todo creation operations.
+/// HTTP request data for creating a new todo.
+/// Contains title field that will be validated.
 #[derive(Debug, Deserialize)]
 pub struct CreateTodoRequest {
     pub title: String,
 }
 
 impl CreateTodoRequest {
-    /// Validates the create request against todo domain business rules.
-    ///
-    /// Enforces domain invariants before allowing a todo to be created.
-    /// This validation is separate from HTTP-layer validation (e.g., JSON format)
-    /// and focuses on todo-specific business rule enforcement.
-    ///
-    /// # Errors
-    ///
-    /// Returns `TodoDomainError::InvalidTitle` if the title doesn't meet business requirements.
+    /// Validates title is non-empty after trimming whitespace.
+    /// Returns TodoDomainError::InvalidTitle if title is empty.
     pub fn validate(&self) -> Result<(), TodoDomainError> {
         if self.title.trim().is_empty() {
             return Err(TodoDomainError::InvalidTitle(
@@ -36,14 +22,8 @@ impl CreateTodoRequest {
     }
 }
 
-/// Request to update an existing todo item.
-///
-/// Uses optional fields to support partial updates, allowing clients to
-/// modify only specific attributes of a todo without affecting others.
-/// Each field is independently validated if present.
-///
-/// **Domain scope**: This DTO is specific to the todo domain and supports
-/// partial updates of todo-specific fields only.
+/// HTTP request data for updating a todo with optional fields.
+/// Only non-None fields will be updated in the database.
 #[derive(Debug, Deserialize)]
 pub struct UpdateTodoRequest {
     pub title: Option<String>,
@@ -51,16 +31,8 @@ pub struct UpdateTodoRequest {
 }
 
 impl UpdateTodoRequest {
-    /// Validates the update request against todo domain business rules.
-    ///
-    /// Only validates fields that are present in the request, allowing for
-    /// partial updates while still enforcing business rules on any fields
-    /// that are being changed.
-    ///
-    /// # Errors
-    ///
-    /// Returns `TodoDomainError::InvalidTitle` if a title is provided but doesn't
-    /// meet business requirements.
+    /// Validates provided title is non-empty after trimming.
+    /// Returns error if title is provided but empty.
     pub fn validate(&self) -> Result<(), TodoDomainError> {
         if let Some(ref t) = self.title {
             if t.trim().is_empty() {

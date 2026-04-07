@@ -7,35 +7,8 @@ use super::dto::{CreateTodoRequest, UpdateTodoRequest};
 use super::entity::Todo;
 
 
-/// Creates a new todo item.
-///
-/// **HTTP Layer Responsibility**: This handler bridges HTTP protocol concerns
-/// with todo business logic, handling request extraction, use case invocation, and
-/// response formatting. It depends only on the todo use case abstraction, remaining
-/// completely unaware of service implementations or data access details.
-///
-/// **Domain scope**: This handler is specific to todo operations and contains
-/// no references to other domains or cross-cutting concerns beyond shared HTTP utilities.
-///
-/// **Architecture role**:
-/// - HTTP boundary: Extracts data from HTTP request, formats HTTP response
-/// - Use case delegation: Calls todo business logic through trait abstraction
-/// - Error translation: AppError automatically converts to HTTP status codes
-/// - Response formatting: Uses consistent API response structure
-///
-/// **POST /todos**
-///
-/// # Request Body
-/// ```json
-/// {
-///   "title": "Complete documentation"
-/// }
-/// ```
-///
-/// # Responses
-/// - `201 Created`: Todo successfully created with generated ID and timestamps
-/// - `400 Bad Request`: Validation errors (empty title, invalid JSON, etc.)
-/// - `500 Internal Server Error`: System failures (database unavailable, etc.)
+/// POST /todos - Creates todo with title validation.
+/// Returns 201 with Todo on success, 400 on validation errors, 500 on system failures.
 pub async fn create_todo(
     State(state): State<crate::app::AppState>,
     ApiJson(req): ApiJson<CreateTodoRequest>,
