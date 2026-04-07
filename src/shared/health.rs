@@ -1,44 +1,12 @@
 use axum::extract::State;
 use axum::response::Json;
+use redis::AsyncCommands;
 use serde_json::{json, Value};
 use sqlx::Row;
 
 
-/// System health check endpoint for infrastructure monitoring and observability.
-///
-/// This handler demonstrates legitimate direct access to the infrastructure layer
-/// for cross-cutting concerns that don't belong in domain use cases. Health checks
-/// are operational concerns, not business operations, so they bypass the normal
-/// use case abstraction and interact directly with infrastructure dependencies.
-///
-/// **Architecture role**:
-/// - Operational monitoring: Verifies external system connectivity and readiness
-/// - Infrastructure access: Directly uses `state.infra` rather than domain use cases
-/// - Service discovery: Provides health information for load balancers and orchestrators
-/// - Failure detection: Enables automated alerting and recovery systems
-///
-/// **Design considerations**:
-/// - Always returns 200 OK to prevent load balancer removal on partial failures
-/// - Provides granular per-service health information for debugging
-/// - Uses minimal database queries to avoid impacting application performance
-/// - Extensible pattern for adding additional infrastructure health checks
-///
-/// **GET /health**
-///
-/// # Response Format
-/// ```json
-/// {
-///   "status": "ok",
-///   "services": {
-///     "database": "healthy",
-///     "redis": "healthy"
-///   }
-/// }
-/// ```
-///
-/// Each service status can be:
-/// - `"healthy"`: Service is operational and responding correctly
-/// - `"unhealthy"`: Service is unavailable or returning errors
+/// GET /health - System health check for database and Redis connectivity.
+/// Returns 200 OK with per-service status for monitoring and load balancers.
 pub async fn health_check(State(state): State<crate::app::AppState>) -> Json<Value> {
     // Check database connectivity with minimal impact
     let db_status = match sqlx::query("SELECT 1 as health_check")
@@ -56,14 +24,23 @@ pub async fn health_check(State(state): State<crate::app::AppState>) -> Json<Val
         Err(_) => "unhealthy",
     };
 
-    // Future: Add Redis, S3, and other infrastructure health checks
-    // let redis_status = check_redis_health(&state.infra.redis).await;
+    // Check Redis connectivity with minimal impact
+    let redis_status = match state.infra.redis_client.get_multiplexed_async_connection().await {
+        Ok(mut conn) => {
+            // Test Redis with a simple operation
+            match conn.set_ex::<_, _, ()>("health_check", "ok", 1).await {
+                Ok(_) => "healthy",
+                Err(_) => "unhealthy",
+            }
+        }
+        Err(_) => "unhealthy",
+    };
 
     Json(json!({
         "status": "ok",
         "services": {
             "database": db_status,
-            // "redis": redis_status,
+            "redis": redis_status,
         }
     }))
 }

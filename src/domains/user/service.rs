@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use uuid::Uuid;
-use redis::AsyncCommands;
-use tracing::{info, warn};
 
-use crate::shared::{AppError, FromDomainError, FromRepositoryError, PaginatedResult, PaginationParams};
+use crate::shared::{
+    AppError, FromDomainError, FromRepositoryError, PaginatedResult, PaginationParams,
+    Cache, CacheExt, user_cache_key, USER_CACHE_TTL
+};
 
 use super::dto::{CreateUserRequest, UpdateUserRequest};
 use super::entity::User;
@@ -13,69 +14,18 @@ use super::error::UserDomainError;
 use super::repository::{UserRepository, UserRepositoryError};
 use super::usecase::UserUsecase;
 
-/// User business logic implementation with PostgreSQL and Redis caching.
-/// Validates requests, enforces email uniqueness, and caches users for 1 hour.
-/// Cache keys: "user:{id}".
+/// User business logic implementation with caching.
+/// Caches users for 1 hour using cache abstraction.
+/// Cache strategy: read-through on get, write-through on create/update, invalidate on update/delete.
 pub struct UserService {
     repo: Arc<dyn UserRepository>,
-    redis_client: Arc<redis::Client>,
+    cache: Arc<dyn Cache + Send + Sync>,
 }
 
 impl UserService {
-    /// Creates service with user repository and Redis client dependencies.
-    pub fn new(repo: Arc<dyn UserRepository>, redis_client: Arc<redis::Client>) -> Self {
-        Self { repo, redis_client }
-    }
-
-    /// Stores user as JSON in Redis with 1-hour TTL. Logs errors but doesn't fail on cache issues.
-    async fn cache_user(&self, user: &User) {
-        if let Ok(mut conn) = self.redis_client.get_multiplexed_async_connection().await {
-            let cache_key = format!("user:{}", user.id);
-            let user_json = match serde_json::to_string(user) {
-                Ok(json) => json,
-                Err(e) => {
-                    warn!("Failed to serialize user for cache: {}", e);
-                    return;
-                }
-            };
-
-            let result: Result<(), redis::RedisError> = conn.set_ex(cache_key, user_json, 3600).await;
-            if let Err(e) = result {
-                warn!("Failed to cache user {}: {}", user.id, e);
-            } else {
-                info!("Cached user {} for 1 hour", user.id);
-            }
-        }
-    }
-
-    /// Returns Some(User) from Redis cache or None if not found/error.
-    async fn get_cached_user(&self, id: Uuid) -> Option<User> {
-        let mut conn = self.redis_client.get_multiplexed_async_connection().await.ok()?;
-        let cache_key = format!("user:{}", id);
-
-        let cached_json: Option<String> = conn.get(cache_key).await.ok()?;
-        if let Some(json) = cached_json {
-            match serde_json::from_str(&json) {
-                Ok(user) => {
-                    info!("Cache hit for user {}", id);
-                    Some(user)
-                }
-                Err(e) => {
-                    warn!("Failed to deserialize cached user {}: {}", id, e);
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Deletes user from Redis cache. Called on updates/deletes.
-    async fn invalidate_cache(&self, id: Uuid) {
-        if let Ok(mut conn) = self.redis_client.get_multiplexed_async_connection().await {
-            let cache_key = format!("user:{}", id);
-            let _: Result<i32, redis::RedisError> = conn.del(cache_key).await;
-        }
+    /// Creates service with user repository and cache dependencies.
+    pub fn new(repo: Arc<dyn UserRepository>, cache: Arc<dyn Cache + Send + Sync>) -> Self {
+        Self { repo, cache }
     }
 }
 
@@ -151,14 +101,14 @@ impl UserUsecase for UserService {
         user.normalize_email();
 
         // Cache the newly created user
-        self.cache_user(&user).await;
+        self.cache.set(&user_cache_key(user.id), &user, USER_CACHE_TTL).await;
 
         Ok(user)
     }
 
     async fn get(&self, id: Uuid) -> Result<User, AppError> {
         // Try cache first
-        if let Some(cached_user) = self.get_cached_user(id).await {
+        if let Some(cached_user) = self.cache.get(&user_cache_key(id)).await {
             return Ok(cached_user);
         }
 
@@ -166,7 +116,7 @@ impl UserUsecase for UserService {
         match self.repo.find_by_id(id).await {
             Ok(Some(user)) => {
                 // Cache the fetched user for future requests
-                self.cache_user(&user).await;
+                self.cache.set(&user_cache_key(user.id), &user, USER_CACHE_TTL).await;
                 Ok(user)
             }
             Ok(None) => Err(AppError::not_found("users")),
@@ -248,8 +198,8 @@ impl UserUsecase for UserService {
             .ok_or_else(|| AppError::not_found("users"))?;
 
         // Invalidate cache and update with new data
-        self.invalidate_cache(id).await;
-        self.cache_user(&updated_user).await;
+        self.cache.delete(&user_cache_key(id)).await;
+        self.cache.set(&user_cache_key(updated_user.id), &updated_user, USER_CACHE_TTL).await;
 
         Ok(updated_user)
     }
@@ -265,7 +215,7 @@ impl UserUsecase for UserService {
         }
 
         // Invalidate cache after successful deletion
-        self.invalidate_cache(id).await;
+        self.cache.delete(&user_cache_key(id)).await;
 
         Ok(())
     }
