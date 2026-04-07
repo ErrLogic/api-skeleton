@@ -1,7 +1,7 @@
 use axum::extract::{Path, Query, State};
 use uuid::Uuid;
 
-use crate::shared::{ApiJson, ApiResponse, AppError, PaginatedResult, PaginationParams};
+use crate::shared::{ApiJson, ApiResponse, AppError, AuthUser, PaginatedResult, PaginationParams};
 
 use super::dto::{CreateUserRequest, UpdateUserRequest, UserInfo};
 use super::entity::User;
@@ -64,22 +64,24 @@ pub async fn list_users(
 }
 
 /// PATCH /users/{id} - Updates user with optional name/email fields.
-/// Returns 200 with updated User, 400 for validation errors, 404 if not found.
+/// PROTECTED - Requires authentication and only allows self-updates.
 pub async fn update_user(
     State(state): State<crate::app::AppState>,
+    auth_user: AuthUser,
     Path(id): Path<Uuid>,
     ApiJson(req): ApiJson<UpdateUserRequest>,
 ) -> Result<ApiResponse<User>, AppError> {
-    let user = state.user_usecase.update(id, req).await?;
+    let user = state.user_usecase.update(id, req, auth_user.user_id).await?;
     Ok(ApiResponse::ok("users", "User updated successfully", user))
 }
 
 /// DELETE /users/{id} - Deletes user permanently.
-/// Returns 204 No Content on success, 404 if not found.
+/// PROTECTED - Requires authentication and only allows self-deletion.
 pub async fn delete_user(
     State(state): State<crate::app::AppState>,
+    auth_user: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<ApiResponse<()>, AppError> {
-    state.user_usecase.delete(id).await?;
+    state.user_usecase.delete(id, auth_user.user_id).await?;
     Ok(ApiResponse::no_content("users", "User deleted successfully"))
 }

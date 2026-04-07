@@ -19,6 +19,9 @@ pub enum AppError {
         fields: HashMap<&'static str, String>,
     },
 
+    #[error("access forbidden")]
+    Forbidden { resource: &'static str },
+
     #[error("internal server error")]
     Internal { resource: &'static str },
 }
@@ -45,6 +48,11 @@ impl AppError {
     /// Creates a not found error with resource context.
     pub fn not_found(resource: &'static str) -> Self {
         AppError::NotFound { resource }
+    }
+
+    /// Creates a forbidden error with resource context.
+    pub fn forbidden(resource: &'static str) -> Self {
+        AppError::Forbidden { resource }
     }
 
     /// Creates an internal server error with resource context.
@@ -82,6 +90,10 @@ impl IntoResponse for AppError {
                     axum::Json(ApiResponse::validation(resource, errors)),
                 )
             }
+            AppError::Forbidden { resource } => (
+                StatusCode::FORBIDDEN,
+                axum::Json(ApiResponse::<serde_json::Value>::forbidden(resource)),
+            ),
             AppError::Internal { resource } => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 axum::Json(ApiResponse::<serde_json::Value>::internal_error(resource)),

@@ -34,11 +34,10 @@ pub struct AppState {
     /// This provides the primary interface for handlers to access domain-specific
     /// business operations. Each domain exposes its operations through use case traits
     /// without coupling handlers to specific service implementations.
+    pub auth_usecase: Arc<dyn crate::domains::auth::AuthUsecase + Send + Sync>,
     pub todo_usecase: Arc<dyn crate::domains::todo::TodoUsecase + Send + Sync>,
     pub user_usecase: Arc<dyn crate::domains::user::UserUsecase + Send + Sync>,
 
-    // Future domain use cases will be added here:
-    // pub auth_usecase: Arc<dyn crate::domains::auth::AuthUsecase + Send + Sync>,
 
     /// Infrastructure layer containing external service connections.
     ///
@@ -61,9 +60,9 @@ impl AppState {
     pub fn new(application: Application, infra: Infra) -> Self {
         Self {
             // Extract domain use cases for direct handler access
+            auth_usecase: application.auth_usecase.clone(),
             todo_usecase: application.todo_usecase.clone(),
             user_usecase: application.user_usecase.clone(),
-            // auth_usecase: application.auth_usecase.clone(),
 
             infra: Arc::new(infra),
         }

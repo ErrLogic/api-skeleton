@@ -149,7 +149,12 @@ impl UserUsecase for UserService {
         Ok(PaginatedResult::new(users, total, &params))
     }
 
-    async fn update(&self, id: Uuid, req: UpdateUserRequest) -> Result<User, AppError> {
+    async fn update(&self, id: Uuid, req: UpdateUserRequest, auth_user_id: Uuid) -> Result<User, AppError> {
+        // Enforce self-only authorization
+        if id != auth_user_id {
+            return Err(AppError::forbidden("users"));
+        }
+
         // Validate against user domain rules
         req.validate()
             .map_err(|e| AppError::from_domain_error("users", e))?;
@@ -204,7 +209,12 @@ impl UserUsecase for UserService {
         Ok(updated_user)
     }
 
-    async fn delete(&self, id: Uuid) -> Result<(), AppError> {
+    async fn delete(&self, id: Uuid, auth_user_id: Uuid) -> Result<(), AppError> {
+        // Enforce self-only authorization
+        if id != auth_user_id {
+            return Err(AppError::forbidden("users"));
+        }
+
         let deleted = self.repo
             .delete(id)
             .await

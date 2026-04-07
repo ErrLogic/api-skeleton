@@ -24,48 +24,35 @@ impl From<sqlx::Error> for TodoRepositoryError {
     }
 }
 
-/// CRUD operations for todo data in PostgreSQL.
-/// All operations are async and may fail with database connectivity issues.
+/// User-scoped CRUD operations for todo data in PostgreSQL.
+/// ALL operations require user_id for multi-tenant security.
 #[async_trait]
 pub trait TodoRepository: Send + Sync {
-    /// Creates a new todo with the given title.
-    ///
-    /// Generates UUID, sets completed=false, and timestamps automatically.
-    /// Returns the complete todo entity with all generated fields.
-    async fn create(&self, title: &str) -> Result<Todo, TodoRepositoryError>;
+    /// Creates todo owned by specified user. Returns todo with generated ID/timestamps.
+    async fn create(&self, user_id: Uuid, title: &str) -> Result<Todo, TodoRepositoryError>;
 
-    /// Retrieves todos with pagination.
-    ///
-    /// Executes two queries: SELECT for data + COUNT(*) for total.
-    /// Orders by created_at DESC (newest first).
-    /// Returns (todos, total_count) for the entire table.
+    /// Returns paginated todos owned by user. Executes SELECT + COUNT queries.
     async fn list_paginated(
         &self,
+        user_id: Uuid,
         page: i64,
         per_page: i64,
     ) -> Result<(Vec<Todo>, i64), TodoRepositoryError>;
 
-    /// Retrieves todo by ID, returns NotFound error if missing.
-    ///
-    /// Unlike optional methods, this explicitly returns TodoRepositoryError::NotFound
-    /// rather than None for missing records.
-    async fn get_by_id_strict(&self, id: Uuid) -> Result<Todo, TodoRepositoryError>;
+    /// Returns todo by ID if owned by user, NotFound error if missing or not owned.
+    async fn get_by_id_strict(&self, id: Uuid, user_id: Uuid) -> Result<Todo, TodoRepositoryError>;
 
-    /// Updates todo fields. Only non-None parameters are updated.
-    ///
-    /// Uses COALESCE in SQL to preserve existing values for None fields.
-    /// Always updates updated_at timestamp. Returns None if todo doesn't exist.
+    /// Updates todo fields if owned by user. Returns None if todo doesn't exist or not owned.
     async fn update(
         &self,
         id: Uuid,
+        user_id: Uuid,
         title: Option<&str>,
         completed: Option<bool>,
     ) -> Result<Option<Todo>, TodoRepositoryError>;
 
-    /// Deletes todo by ID. Returns true if todo was found and deleted.
-    ///
-    /// Returns false if no todo exists with the given ID (not an error).
-    async fn delete(&self, id: Uuid) -> Result<bool, TodoRepositoryError>;
+    /// Deletes todo by ID if owned by user. Returns true if found and deleted.
+    async fn delete(&self, id: Uuid, user_id: Uuid) -> Result<bool, TodoRepositoryError>;
 }
 
 /// Maps PostgreSQL todos table rows to Todo entities.
@@ -75,6 +62,7 @@ struct TodoRow {
     id: Uuid,
     title: String,
     completed: bool,
+    user_id: Uuid,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -85,6 +73,7 @@ impl From<TodoRow> for Todo {
             id: row.id,
             title: row.title,
             completed: row.completed,
+            user_id: row.user_id,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -106,14 +95,15 @@ impl PgTodoRepository {
 
 #[async_trait]
 impl TodoRepository for PgTodoRepository {
-    async fn create(&self, title: &str) -> Result<Todo, TodoRepositoryError> {
+    async fn create(&self, user_id: Uuid, title: &str) -> Result<Todo, TodoRepositoryError> {
         let row: TodoRow = sqlx::query_as(
             r#"
-            INSERT INTO todos (title)
-            VALUES ($1)
+            INSERT INTO todos (user_id, title)
+            VALUES ($1, $2)
             RETURNING *
             "#,
         )
+        .bind(user_id)
         .bind(title)
         .fetch_one(&self.pool)
         .await?;
@@ -123,29 +113,33 @@ impl TodoRepository for PgTodoRepository {
 
     async fn list_paginated(
         &self,
+        user_id: Uuid,
         page: i64,
         per_page: i64,
     ) -> Result<(Vec<Todo>, i64), TodoRepositoryError> {
         let offset = (page - 1) * per_page;
         let rows: Vec<TodoRow> = sqlx::query_as(
-            r#"SELECT * FROM todos ORDER BY created_at DESC LIMIT $1 OFFSET $2"#,
+            r#"SELECT * FROM todos WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3"#,
         )
+        .bind(user_id)
         .bind(per_page)
         .bind(offset)
         .fetch_all(&self.pool)
         .await?;
 
-        let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM todos")
+        let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM todos WHERE user_id = $1")
+            .bind(user_id)
             .fetch_one(&self.pool)
             .await?;
 
         Ok((rows.into_iter().map(Todo::from).collect(), total.0))
     }
 
-    async fn get_by_id_strict(&self, id: Uuid) -> Result<Todo, TodoRepositoryError> {
+    async fn get_by_id_strict(&self, id: Uuid, user_id: Uuid) -> Result<Todo, TodoRepositoryError> {
         let row: Option<TodoRow> =
-            sqlx::query_as(r#"SELECT * FROM todos WHERE id = $1"#)
+            sqlx::query_as(r#"SELECT * FROM todos WHERE id = $1 AND user_id = $2"#)
                 .bind(id)
+                .bind(user_id)
                 .fetch_optional(&self.pool)
                 .await?;
 
@@ -159,6 +153,7 @@ impl TodoRepository for PgTodoRepository {
     async fn update(
         &self,
         id: Uuid,
+        user_id: Uuid,
         title: Option<&str>,
         completed: Option<bool>,
     ) -> Result<Option<Todo>, TodoRepositoryError> {
@@ -169,23 +164,25 @@ impl TodoRepository for PgTodoRepository {
                 title        = COALESCE($1, title),
                 completed    = COALESCE($2, completed),
                 updated_at   = NOW()
-            WHERE id = $3
+            WHERE id = $3 AND user_id = $4
             RETURNING *
             "#,
         )
         .bind(title)
         .bind(completed)
         .bind(id)
+        .bind(user_id)
         .fetch_optional(&self.pool)
         .await?;
 
         Ok(row.map(Todo::from))
     }
 
-    async fn delete(&self, id: Uuid) -> Result<bool, TodoRepositoryError> {
+    async fn delete(&self, id: Uuid, user_id: Uuid) -> Result<bool, TodoRepositoryError> {
         let result =
-            sqlx::query(r#"DELETE FROM todos WHERE id = $1"#)
+            sqlx::query(r#"DELETE FROM todos WHERE id = $1 AND user_id = $2"#)
                 .bind(id)
+                .bind(user_id)
                 .execute(&self.pool)
                 .await?;
 

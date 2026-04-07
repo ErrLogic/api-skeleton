@@ -124,6 +124,18 @@ impl<T: Serialize> ApiResponse<T> {
         }
     }
 
+    /// Creates a forbidden error response.
+    /// Used when authenticated users don't have permission to access a resource.
+    pub fn forbidden(attribute: &'static str) -> Self {
+        Self {
+            attribute,
+            status: "error",
+            message: "Access forbidden".into(),
+            data: None,
+            errors: Vec::new(),
+        }
+    }
+
     /// Creates a validation error response with field-level details.
     ///
     /// Used when client input fails business rule validation, providing

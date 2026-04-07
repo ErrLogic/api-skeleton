@@ -59,14 +59,14 @@ impl FromRepositoryError<TodoRepositoryError> for AppError {
 
 #[async_trait]
 impl TodoUsecase for TodoService {
-    async fn create(&self, req: CreateTodoRequest) -> Result<Todo, AppError> {
+    async fn create(&self, user_id: Uuid, req: CreateTodoRequest) -> Result<Todo, AppError> {
         // Validate against todo domain rules
         req.validate()
             .map_err(|e| AppError::from_domain_error("todos", e))?;
 
-        // Persist through todo repository
+        // Persist through todo repository with user ownership
         let todo = self.repo
-            .create(&req.title)
+            .create(user_id, &req.title)
             .await
             .map_err(|e| AppError::from_repo_error("todos", e))?;
 
@@ -76,31 +76,36 @@ impl TodoUsecase for TodoService {
         Ok(todo)
     }
 
-    async fn list_paginated(&self, params: PaginationParams) -> Result<PaginatedResult<Todo>, AppError> {
-
-        // Fetch data through todo repository
+    async fn list_paginated(&self, user_id: Uuid, params: PaginationParams) -> Result<PaginatedResult<Todo>, AppError> {
+        // Fetch user-scoped data through todo repository
         let (data, total) = self
             .repo
-            .list_paginated(params.validated_page(), params.validated_per_page())
+            .list_paginated(user_id, params.validated_page(), params.validated_per_page())
             .await
             .map_err(|e| AppError::from_repo_error("todos", e))?;
 
         // Use domain method to get completion statistics
         let (completed_count, _total_todos) = self.get_completion_stats(&data).await;
-        info!("Page {} has {}/{} completed todos", params.validated_page(), completed_count, data.len());
+        info!("User {} page {} has {}/{} completed todos", user_id, params.validated_page(), completed_count, data.len());
 
         // Create paginated result using shared structure
         Ok(PaginatedResult::new(data, total, &params))
     }
 
-    async fn get(&self, id: Uuid) -> Result<Todo, AppError> {
+    async fn get(&self, id: Uuid, user_id: Uuid) -> Result<Todo, AppError> {
         // Try cache first
-        if let Some(cached_todo) = self.cache.get(&todo_cache_key(id)).await {
-            return Ok(cached_todo);
+        if let Some(cached_todo) = self.cache.get::<Todo>(&todo_cache_key(id)).await {
+            // Verify cached todo belongs to requesting user
+            if cached_todo.is_owned_by(user_id) {
+                return Ok(cached_todo);
+            } else {
+                // Invalid ownership - remove from cache and continue to DB lookup
+                self.cache.delete(&todo_cache_key(id)).await;
+            }
         }
 
-        // Cache miss - fetch from repository using strict method for demonstration
-        match self.repo.get_by_id_strict(id).await {
+        // Cache miss or ownership mismatch - fetch from repository with user filter
+        match self.repo.get_by_id_strict(id, user_id).await {
             Ok(todo) => {
                 // Cache the fetched todo for future requests
                 self.cache.set(&todo_cache_key(todo.id), &todo, TODO_CACHE_TTL).await;
@@ -111,14 +116,14 @@ impl TodoUsecase for TodoService {
         }
     }
 
-    async fn update(&self, id: Uuid, req: UpdateTodoRequest) -> Result<Todo, AppError> {
+    async fn update(&self, id: Uuid, user_id: Uuid, req: UpdateTodoRequest) -> Result<Todo, AppError> {
         // Validate against todo domain rules
         req.validate()
             .map_err(|e| AppError::from_domain_error("todos", e))?;
 
-        // Update through todo repository
+        // Update through todo repository with user ownership check
         let updated_todo = self.repo
-            .update(id, req.title.as_deref(), req.completed)
+            .update(id, user_id, req.title.as_deref(), req.completed)
             .await
             .map_err(|e| AppError::from_repo_error("todos", e))?
             .ok_or_else(|| AppError::not_found("todos"))?;
@@ -129,17 +134,17 @@ impl TodoUsecase for TodoService {
 
         // Log completion status change using domain method
         if updated_todo.is_completed() {
-            info!("Todo {} marked as completed", id);
+            info!("Todo {} marked as completed by user {}", id, user_id);
         } else {
-            info!("Todo {} marked as incomplete", id);
+            info!("Todo {} marked as incomplete by user {}", id, user_id);
         }
 
         Ok(updated_todo)
     }
 
-    async fn delete(&self, id: Uuid) -> Result<(), AppError> {
+    async fn delete(&self, id: Uuid, user_id: Uuid) -> Result<(), AppError> {
         let deleted = self.repo
-            .delete(id)
+            .delete(id, user_id)
             .await
             .map_err(|e| AppError::from_repo_error("todos", e))?;
 
@@ -149,6 +154,8 @@ impl TodoUsecase for TodoService {
 
         // Invalidate cache after successful deletion
         self.cache.delete(&todo_cache_key(id)).await;
+
+        info!("Todo {} deleted by user {}", id, user_id);
 
         Ok(())
     }
